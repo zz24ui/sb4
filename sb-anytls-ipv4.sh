@@ -21,6 +21,7 @@ REALITY_PRIVATE=""
 REALITY_PUBLIC=""
 REALITY_SHORT_ID=""
 HY2_PASSWORD=""
+HY2_OBFS_PASSWORD=""
 ANYTLS_PASSWORD=""
 
 SNI=www.tencentcloud.com
@@ -101,6 +102,9 @@ Client configs need sing-box 1.14.0+ (http_clients, DNS evaluate) and mihomo
 Always installs the latest stable sing-box release; re-running upgrades it.
 REALITY, Hysteria2 and AnyTLS all use www.tencentcloud.com as the SNI.
 Hysteria2 and AnyTLS use a self-signed certificate; clients skip verification.
+Hysteria2 also uses Salamander obfuscation with its own obfs password, so
+networks that drop plain QUIC/HTTP3 packets cannot recognise it. Clients must
+send the same obfs password; share links and client configs include it.
 Re-running keeps the existing credentials; --uninstall removes them.
 
 State lives under /root/sing-box (binary, config, logs, pids).
@@ -302,6 +306,8 @@ $saved_settings
 SAVED
   ANYTLS_PASSWORD=$(jq -r '(.inbounds[]? | select(.type == "anytls") | .users[0].password) // empty' \
     "$CONF_FILE" 2>/dev/null) || ANYTLS_PASSWORD=""
+  HY2_OBFS_PASSWORD=$(jq -r '(.inbounds[]? | select(.type == "hysteria2") | .obfs.password) // empty' \
+    "$CONF_FILE" 2>/dev/null) || HY2_OBFS_PASSWORD=""
   REALITY_PUBLIC=$(cat "$REALITY_PUBLIC_FILE")
 }
 
@@ -321,6 +327,8 @@ generate_credentials() {
   fi
   [ -n "$ANYTLS_PASSWORD" ] || ANYTLS_PASSWORD=$(openssl rand -hex 16) \
     || die "could not generate AnyTLS password"
+  [ -n "$HY2_OBFS_PASSWORD" ] || HY2_OBFS_PASSWORD=$(openssl rand -hex 16) \
+    || die "could not generate Hysteria2 obfs password"
 }
 
 write_config() (
@@ -401,6 +409,10 @@ write_config() (
           "password": "$HY2_PASSWORD"
         }
       ],
+      "obfs": {
+        "type": "salamander",
+        "password": "$HY2_OBFS_PASSWORD"
+      },
       "tls": {
         "enabled": true,
         "server_name": "$SNI",
@@ -463,6 +475,8 @@ load_credentials() {
   IFS="$(printf '\t')" read -r VLESS_UUID SNI REALITY_SHORT_ID HY2_PASSWORD ANYTLS_PASSWORD << SETTINGS
 $client_settings
 SETTINGS
+  HY2_OBFS_PASSWORD=$(jq -r '(.inbounds[]? | select(.type == "hysteria2") | .obfs.password) // empty' \
+    "$CONF_FILE" 2>/dev/null) || HY2_OBFS_PASSWORD=""
   [ -s "$REALITY_PUBLIC_FILE" ] || die "missing $REALITY_PUBLIC_FILE; re-run sb-anytls-ipv4.sh to generate credentials"
   REALITY_PUBLIC=$(cat "$REALITY_PUBLIC_FILE")
 }
@@ -816,10 +830,19 @@ show_links() {
   printf '  sni         %s\n' "$SNI"
 
   print_section "Hysteria2" "$HY2_PORT/udp"
-  printf '  hysteria2://%s@%s:%s?sni=%s&alpn=h3&insecure=1#hysteria2\n' \
-    "$HY2_PASSWORD" "$SERVER" "$HY2_PORT" "$SNI"
+  if [ -n "$HY2_OBFS_PASSWORD" ]; then
+    printf '  hysteria2://%s@%s:%s?sni=%s&alpn=h3&insecure=1&obfs=salamander&obfs-password=%s#hysteria2\n' \
+      "$HY2_PASSWORD" "$SERVER" "$HY2_PORT" "$SNI" "$HY2_OBFS_PASSWORD"
+  else
+    printf '  hysteria2://%s@%s:%s?sni=%s&alpn=h3&insecure=1#hysteria2\n' \
+      "$HY2_PASSWORD" "$SERVER" "$HY2_PORT" "$SNI"
+  fi
   printf '  password    %s\n' "$HY2_PASSWORD"
   printf '  sni         %s\n' "$SNI"
+  if [ -n "$HY2_OBFS_PASSWORD" ]; then
+    printf '  obfs        salamander\n'
+    printf '  obfs pwd    %s\n' "$HY2_OBFS_PASSWORD"
+  fi
 
   print_section "AnyTLS" "$ANYTLS_PORT/tcp"
   printf '  anytls://%s@%s:%s?sni=%s&insecure=1#anytls\n' \
@@ -841,7 +864,8 @@ show_links() {
 # working IPv6 should also disable IPv6 itself for a complete block.
 # $1 adds platform differences.
 singbox_client_config() {
-  jq "$1" << CONFIG
+  jq "${1:-.} | if \$obfs == \"\" then .outbounds = [.outbounds[] | if .type == \"hysteria2\" then del(.obfs) else . end] else . end" \
+    --arg obfs "$HY2_OBFS_PASSWORD" << CONFIG
 {
   "log": {
     "level": "warn",
@@ -947,6 +971,10 @@ singbox_client_config() {
       "server": "$SERVER",
       "server_port": $HY2_PORT,
       "password": "$HY2_PASSWORD",
+      "obfs": {
+        "type": "salamander",
+        "password": "$HY2_OBFS_PASSWORD"
+      },
       "tls": {
         "enabled": true,
         "server_name": "$SNI",
@@ -1037,6 +1065,10 @@ singbox_client_ios() {
 
 # mihomo needs 1.19.0 or newer for the anytls proxy type.
 clash_client_common() {
+  hy2_obfs_yaml=""
+  if [ -n "$HY2_OBFS_PASSWORD" ]; then
+    hy2_obfs_yaml=$(printf '    obfs: salamander\n    obfs-password: "%s"\n' "$HY2_OBFS_PASSWORD")
+  fi
   cat << CONFIG
 # Written by sb-anytls-ipv4.sh. Contains credentials, so keep this file private.
 mode: rule
@@ -1092,6 +1124,7 @@ proxies:
     skip-cert-verify: true
     alpn:
       - h3
+$hy2_obfs_yaml
   - name: anytls
     type: anytls
     server: "$SERVER"
@@ -1156,6 +1189,10 @@ CONFIG
 
 # Egern is only available on Apple devices.
 egern_client() {
+  egern_obfs_yaml=""
+  if [ -n "$HY2_OBFS_PASSWORD" ]; then
+    egern_obfs_yaml=$(printf '      obfs: salamander\n      obfs_password: "%s"\n' "$HY2_OBFS_PASSWORD")
+  fi
   cat << CONFIG
 # Written by sb-anytls-ipv4.sh. Contains credentials, so keep this file private.
 ipv6: false
@@ -1199,6 +1236,7 @@ proxies:
       auth: "$HY2_PASSWORD"
       sni: "$SNI"
       skip_tls_verify: true
+$egern_obfs_yaml
   - anytls:
       name: anytls
       server: "$SERVER"
